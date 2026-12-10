@@ -1026,15 +1026,15 @@ class SmartTemplateLogic(ScriptedLoadableModuleLogic):
       if self.pubWorld is None:
           self.pubWorld = self.rosNode.CreateAndAddPublisherNode('TransformStamped', '/world_pose')
       if self.pubGoal is None:
-        self.pubGoal = self.rosNode.CreateAndAddPublisherNode('Point', '/desired_position')
+        self.pubGoal = self.rosNode.CreateAndAddPublisherNode('PointStamped', '/desired_position')
       if self.pubCommand is None:
         self.pubCommand = self.rosNode.CreateAndAddPublisherNode('String', '/desired_command')
       if self.pubEntry is None:
-        self.pubEntry = self.rosNode.CreateAndAddPublisherNode('Point', '/planned_entry')
+        self.pubEntry = self.rosNode.CreateAndAddPublisherNode('PointStamped', '/planned_entry')
       if self.pubTarget is None:
-        self.pubTarget = self.rosNode.CreateAndAddPublisherNode('Point', '/planned_target')
+        self.pubTarget = self.rosNode.CreateAndAddPublisherNode('PointStamped', '/planned_target')
       if self.pubTrackedTip is None:
-        self.pubTrackedTip = self.rosNode.CreateAndAddPublisherNode('Point', '/tracked_tip')
+        self.pubTrackedTip = self.rosNode.CreateAndAddPublisherNode('PointStamped', '/tracked_tip')
       if self.subJoints is None:
         self.subJoints = self.rosNode.CreateAndAddSubscriberNode('JointState', '/joint_states')
         self.observeJoints = self.subJoints.AddObserver('ModifiedEvent', self.onSubJointsMsg)
@@ -1104,7 +1104,7 @@ class SmartTemplateLogic(ScriptedLoadableModuleLogic):
     world_msg = self.pubWorld.GetBlankMessage()
     world_msg.SetTransform(self.mat_RobotToScanner)
     self.pubWorld.Publish(world_msg)
-    self.printVtkMatrix4x4(self.mat_RobotToScanner, '\world_pose')
+    self.printVtkMatrix4x4(self.mat_RobotToScanner, '/world_pose')
     # Update robot position markups node
     displayNode = self.robotPositionMarkupsNode.GetDisplayNode()
     displayNode.SetVisibility(True)
@@ -1169,11 +1169,16 @@ class SmartTemplateLogic(ScriptedLoadableModuleLogic):
 
   def getTipPosition(self):
     return self.getTranslation(self.trackedTipNode)
-
+  
   def getPlanningPoint(self, planningMarkupsNode, name='TARGET'):
     if planningMarkupsNode:
       idx = planningMarkupsNode.GetControlPointIndexByLabel(name)
-      return list(planningMarkupsNode.GetNthControlPointPosition(idx))
+      if idx < 0:
+        return None
+      else:
+        return list(planningMarkupsNode.GetNthControlPointPositionWorld(idx))
+    else:
+      return None
 
   def getNumberOfPoints(self,planningMarkupsNode):
     if planningMarkupsNode is not None:
@@ -1264,37 +1269,68 @@ class SmartTemplateLogic(ScriptedLoadableModuleLogic):
     planningMarkupsNode.SetLocked(True)
     return True
 
-  def publishPlanning(self, planningMarkupsNode):
-    # Get Points in scanner coordinates
-    entry_scanner = [*self.getPlanningPoint(planningMarkupsNode,'ENTRY'), 1.0]
-    target_scanner = [*self.getPlanningPoint(planningMarkupsNode,'TARGET'), 1.0]
-    # Convert to ZFrame in [m]
-    entry_zframe = self.mat_ScannerToZFrame.MultiplyPoint(entry_scanner)
-    target_zframe = self.mat_ScannerToZFrame.MultiplyPoint(target_scanner)
-    # Publish entry message
-    entry_msg = self.pubEntry.GetBlankMessage()
-    entry_msg.SetX(0.001*entry_zframe[0])
-    entry_msg.SetY(0.001*entry_zframe[1])
-    entry_msg.SetZ(0.001*entry_zframe[2])
-    self.pubEntry.Publish(entry_msg)
-    print('Published entry = [%.4f, %.4f, %.4f] in [m] ZFrame' % (0.001*entry_zframe[0], 0.001*entry_zframe[1], 0.001*entry_zframe[2]))
-    # Publish target message
-    target_msg = self.pubTarget.GetBlankMessage()
-    target_msg.SetX(0.001*target_zframe[0])
-    target_msg.SetY(0.001*target_zframe[1])
-    target_msg.SetZ(0.001*target_zframe[2])
-    self.pubTarget.Publish(target_msg)
-    print('Published target = [%.4f, %.4f, %.4f] in [m] ZFrame' % (0.001*target_zframe[0], 0.001*target_zframe[1], 0.001*target_zframe[2]))
+  # Publisher helper
+  def publishStampedPoint(self, publisher, xyz_mm, frame_id, stamp_ns):
+    msg = publisher.GetBlankMessage()
+    header = msg.GetHeader()
+    header.SetFrameId(frame_id)
+    sec, nanosec = divmod(stamp_ns, 1_000_000_000)
+    stamp = header.GetStamp()
+    stamp.SetSec(sec)
+    stamp.SetNanosec(nanosec)
+    # Slicer supply millimeters
+    # ROS PointStamped carries meters
+    x_m, y_m, z_m = (float(value) * 0.001 for value in xyz_mm)
+    point = msg.GetPoint()
+    point.SetX(x_m)
+    point.SetY(y_m)
+    point.SetZ(z_m)
+    publisher.Publish(msg)
+    print(
+      f'Sent {publisher.GetTopic()} in {frame_id}: '
+      f'XYZ = ({x_m:.6f}, {y_m:.6f}, {z_m:.6f}) [m], '
+      f'ROS stamp = {sec}.{nanosec:09d}'
+    )
 
+  def publishPlanning(self, planningMarkupsNode):
+    if self.pubEntry is None or self.pubTarget is None:
+      slicer.util.errorDisplay('Load Robot to initialize the planning publishers.')
+      return False
+    if planningMarkupsNode is None:
+      slicer.util.errorDisplay('Select the planning markups node first.')
+      return False
+    points_mm = {}
+    for label in ('ENTRY', 'TARGET'):
+      index = planningMarkupsNode.GetControlPointIndexByLabel(label)
+      if (
+        index < 0
+        or planningMarkupsNode.GetNthControlPointPositionStatus(index)
+           != planningMarkupsNode.PositionDefined
+      ):
+        slicer.util.errorDisplay(f'Define the {label} planning point first.')
+        return False
+      xyz_mm = [0.0, 0.0, 0.0]
+      planningMarkupsNode.GetNthControlPointPositionWorld(index, xyz_mm)
+      points_mm[label] = xyz_mm
+    stamp_ns = self.rosNode.GetROS2TimeNanoseconds()
+    if stamp_ns <= 0:
+      slicer.util.errorDisplay('The SlicerROS2 clock is not ready.')
+      return False
+    self.publishStampedPoint(self.pubEntry, points_mm['ENTRY'], 'world', stamp_ns)
+    self.publishStampedPoint(self.pubTarget, points_mm['TARGET'], 'world', stamp_ns)
+    return True
+  
   def sendDesiredPosition(self, goal):
-    # Publish desired_position message
+    if self.pubGoal is None:
+      slicer.util.errorDisplay('Load Robot to initialize /desired_position.')
+      return False
+    stamp_ns = self.rosNode.GetROS2TimeNanoseconds()
+    if stamp_ns <= 0:
+      slicer.util.errorDisplay('The SlicerROS2 clock is not ready.')
+      return False
+    self.publishStampedPoint(self.pubGoal, goal, 'base_link', stamp_ns)
     self.desired_position = goal
-    goal_msg = self.pubGoal.GetBlankMessage()
-    goal_msg.SetX(self.desired_position[0])
-    goal_msg.SetY(self.desired_position[1])
-    goal_msg.SetZ(self.desired_position[2])
-    self.pubGoal.Publish(goal_msg)
-    print('Desired position = [%.4f, %.4f, %.4f] XYZ' % (self.desired_position[0], self.desired_position[1], self.desired_position[2]))
+    return True
 
   def sendDesiredCommand(self, command):
     # Publish desired_command message
